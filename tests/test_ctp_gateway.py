@@ -532,3 +532,178 @@ def test_close_without_connection_does_not_exit(
     md_api.close()
 
     assert recorder.calls == []
+
+
+def test_ctp_transient_auth_errors_retry_and_stop_after_success_disconnect_or_limit(gateway, monkeypatch):
+    now = 0
+    monkeypatch.setattr(ctp_gateway, "monotonic", lambda: now)
+    timer_handlers = set()
+    requests = []
+    state = {}
+    gateway.observe_state = state.update
+    gateway.enable_sync()
+    api = gateway.td_api
+    api.auth_code = "test"
+    monkeypatch.setattr(gateway.event_engine, "register", lambda name, handler: timer_handlers.add(handler))
+    monkeypatch.setattr(gateway.event_engine, "unregister", lambda name, handler: timer_handlers.remove(handler))
+    gateway.init_query()
+    timer, = timer_handlers
+    monkeypatch.setattr(api, "reqAuthenticate", lambda *args: requests.append(now) if api.attempts else 0)
+
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 1, True)
+    assert state["error_code"] == "CTP_AUTH_FRONT_NOT_READY"
+    assert state["ctp_auth_error_id"] == 7
+    now = 14
+    timer(None)
+    assert not requests
+    now = 15
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 8}, 2, True)
+    now = 75
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 3, True)
+    now = 200
+    timer(None)
+    assert requests == [15, 75]
+    assert state["state"] == "AUTHENTICATION_FAILED"
+
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 4, True)
+    api.onFrontDisconnected(4097)
+    now = 300
+    timer(None)
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 63}, 5, True)
+    now = 400
+    timer(None)
+    assert requests == [15, 75]
+    assert state["ctp_auth_error_id"] == 63
+
+    api.auth_failed = False  # new credentials
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 8}, 6, True)
+    now = 415
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 0}, 7, True)
+    now = 500
+    timer(None)
+    assert requests == [15, 75, 415]
+    assert state["error_code"] is None
+    gateway.close()
+    assert not timer_handlers
+
+
+def test_managed_login_flow_control_and_disconnect(gateway, monkeypatch):
+    gateway.enable_sync()
+    api = gateway.td_api
+    monkeypatch.setattr(api, "reqSettlementInfoConfirm", lambda *args: 0)
+    results = iter([-3, -2, 0])
+    monkeypatch.setattr(api, "reqQryInstrument", lambda *args: next(results))
+    api.userid = "a"
+    api.onFrontConnected()
+    login = dict(FrontID=1, SessionID=2, TradingDay="20261225")
+    api.onRspUserLogin(login, {"ErrorID": 0}, 1, True)
+    assert gateway.trading_day == "20261225" and gateway.account == "a"
+    api.onRspSettlementInfoConfirm({}, {}, 2, True)
+    api.retry()
+    assert api.retry_instruments
+    api.retry()
+    assert not api.retry_instruments and api.instrument_reqid == 5
+    api.onFrontDisconnected(4097)
+    api.onRspUserLogin(login, {"ErrorID": 0}, 1, True)
+    api.onRspQryInstrument({}, {}, 5, True)
+    assert not gateway.account and gateway.trading_day is None and not api.contract_inited
+
+
+def test_managed_batches(gateway, sink, monkeypatch):
+    gateway.enable_sync()
+    add_contract()
+    gateway.contracts.update(ctp_gateway.symbol_contract_map)
+    api = gateway.td_api
+    api.login_status = api.contract_inited = True
+    state = {}
+    gateway.observe_state = state.update
+    accounts = []
+    gateway.on_account = accounts.append
+    row = dict(AccountID="A", CurrencyID="CNY", Balance=10, FrozenMargin=0,
+               FrozenCash=0, FrozenCommission=0, Available=0)
+    api.query_account()
+    api.onRspQryTradingAccount(row, {}, 1, False)
+    assert not accounts
+    api.query_account()
+    api.onRspQryTradingAccount(row, {}, 1, True)
+    api.onRspQryTradingAccount({}, {}, 2, True)
+    assert not accounts and state["error_code"] == "CTP_QUERY_REJECTED"
+    api.query_account()
+    api.onRspQryTradingAccount(row, {}, 3, False)
+    api.onRspQryTradingAccount({}, {}, 3, True)
+    assert len(accounts) == 1 and accounts[0].available == 0 and accounts[0].source_currency == "CNY"
+    api.query_position()
+    api.onRspQryInvestorPosition(position_data(), {}, 4, False)
+    api.onRspQryInvestorPosition(position_data(InstrumentID="unknown"), {}, 4, True)
+    api.onRspQryInvestorPosition({}, {}, 4, True)
+    assert not sink.positions and "positions_initialized" not in state
+    api.query_position()
+    api.onRspQryInvestorPosition(position_data(), {}, 5, False)
+    api.onRspQryInvestorPosition({}, {}, 5, True)
+    assert sink.positions[0].yd_volume == 2 and state["positions_initialized"]
+    monkeypatch.setattr(api, "reqQryInvestorPosition", lambda *args: -2)
+    api.query_position()
+    api.onRspQryInvestorPosition(position_data(), {}, 6, True)
+    assert len(sink.positions) == 1
+
+
+def test_order_trade_cancel_and_close_offsets(gateway, recorder, monkeypatch):
+    add_contract()
+    api = gateway.td_api
+    api.contract_inited = True
+    trades = []
+    monkeypatch.setattr(gateway, "on_trade", trades.append)
+    api.onRtnOrder(rtn_order())
+    api.onRtnTrade(rtn_order(TradeDate="20250926", TradeTime="09:31:00", TradeID="T1",
+                             Volume=1, Price=3000, OffsetFlag=THOST_FTDC_OF_Open))
+    assert trades[0].orderid == "1_2_7" and trades[0].tradeid == "T1"
+    monkeypatch.setattr(api, "reqOrderAction", recorder.make_stub("cancel"))
+    from vnpy.trader.object import CancelRequest
+    api.cancel_order(CancelRequest("1_2_7", "rb2510", Exchange.SHFE))
+    payload = recorder.calls[-1][1]
+    assert (payload["SessionID"], payload["FrontID"], payload["OrderRef"]) == (2, 1, "7")
+    req = order_request()
+    contract = gateway.contracts[req.symbol]
+    contract.pricetick = 0.5
+    for exchange in (Exchange.SHFE, Exchange.INE):
+        req.exchange = exchange
+        req.offset = Offset.CLOSE
+        with pytest.raises(ValueError, match="EXPLICIT_CLOSE"):
+            gateway.validate_order(req, contract)
+        for req.offset in (Offset.CLOSETODAY, Offset.CLOSEYESTERDAY):
+            gateway.validate_order(req, contract)
+    req.price = 100.1
+    with pytest.raises(ValueError, match="PRICE_TICK"):
+        gateway.validate_order(req, contract)
+
+
+def test_managed_query_error_stale_md_and_release(gateway, recorder, sink):
+    gateway.enable_sync()
+    add_contract()
+    gateway.contracts.update(ctp_gateway.symbol_contract_map)
+    gateway.init_query()
+    api, md = gateway.td_api, gateway.md_api
+    api.connect_status = md.connect_status = True
+    api.login_status = api.contract_inited = True
+    api.query_position()
+    api.onRspQryInvestorPosition(position_data(), {}, 1, False)
+    api.onRspError({"ErrorID": 9}, 1, True)
+    api.onRspQryInvestorPosition({}, {}, 1, True)
+    assert not sink.positions
+    md.onFrontConnected()
+    md.onFrontDisconnected(4097)
+    md.onRspUserLogin({}, {"ErrorID": 0}, 1, True)
+    assert not md.login_status
+    md.onFrontConnected()
+    md.onRspUserLogin({}, {"ErrorID": 0}, 2, True)
+    assert md.login_status
+    gateway.close()
+    gateway.close()
+    assert recorder.names().count("exit") == 2

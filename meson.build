@@ -1,7 +1,7 @@
 project(
   'vnpy_ctp',
   'cpp',
-  version: '6.7.11.6',
+  version: '6.7.11.6.post1',
   license: 'MIT',
   meson_version: '>=1.7.0',
   default_options: [
@@ -181,6 +181,7 @@ python_files = [
   ['vnpy_ctp/api/__init__.py', 'vnpy_ctp/api'],
   ['vnpy_ctp/api/ctp_constant.py', 'vnpy_ctp/api'],
   ['vnpy_ctp/gateway/__init__.py', 'vnpy_ctp/gateway'],
+  ['vnpy_ctp/gateway/commission.py', 'vnpy_ctp/gateway'],
   ['vnpy_ctp/gateway/ctp_gateway.py', 'vnpy_ctp/gateway'],
 ]
 

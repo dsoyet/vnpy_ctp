@@ -4,9 +4,14 @@ from collections.abc import Callable
 import sys
 from datetime import datetime
 from functools import lru_cache
-from threading import Lock
-from time import sleep
+from threading import Lock, RLock
+from time import monotonic
+from decimal import Decimal
+from math import isfinite
+
 from pathlib import Path
+
+from .commission import CommissionQuery
 
 from vnpy.event import EventEngine, Event
 from vnpy.trader.constant import (
@@ -166,6 +171,35 @@ class CtpGateway(BaseGateway):
         self.md_api: CtpMdApi = CtpMdApi(self)
 
         self.count: int = 0
+        self.contracts = symbol_contract_map
+        self.commission = CommissionQuery(self.td_api)
+        self.managed = False
+        self.trading_day: str | None = None
+        self.observe_state: Callable = lambda **values: None
+        self.on_connection_lost: Callable = lambda: None
+        self.begin_snapshot: Callable = lambda table: lambda emit: bool(emit and not emit())
+
+    @property
+    def account(self) -> str:
+        return self.td_api.userid if self.td_api.login_status else ""
+
+    def enable_sync(self) -> None:
+        self.managed = True
+        self.contracts = {}
+
+    @staticmethod
+    def validate_order(req: OrderRequest, contract: ContractData) -> None:
+        step = Decimal(str(contract.pricetick))
+        price = Decimal(str(req.price))
+        if not step.is_finite() or step <= 0 or not price.is_finite() or price % step or Decimal(str(float(price))) != price:
+            raise ValueError("INVALID_PRICE_TICK")
+        if (req.volume % 1 or req.volume < contract.min_volume or req.volume > 2147483647
+                or (contract.max_volume and req.volume > contract.max_volume)):
+            raise ValueError("INVALID_VOLUME")
+        split = req.exchange in (Exchange.SHFE, Exchange.INE)
+        allowed = (Offset.CLOSETODAY, Offset.CLOSEYESTERDAY) if split else (Offset.CLOSE,)
+        if req.offset != Offset.OPEN and req.offset not in allowed:
+            raise ValueError("EXPLICIT_CLOSE_OFFSET_REQUIRED")
 
     def connect(self, setting: dict) -> None:
         """连接交易接口"""
@@ -222,19 +256,24 @@ class CtpGateway(BaseGateway):
 
     def close(self) -> None:
         """关闭接口"""
+        self.event_engine.unregister(EVENT_TIMER, self.process_timer_event)
+        self.td_api.invalidate()
         self.td_api.close()
         self.md_api.close()
 
     def write_error(self, msg: str, error: dict) -> None:
         """输出错误信息日志"""
         error_id: int = error["ErrorID"]
-        error_msg: str = error["ErrorMsg"]
+        error_msg: str = error.get("ErrorMsg", "")
 
         log_msg: str = f"{msg}，代码：{error_id}，信息：{error_msg}"
         self.write_log(log_msg)
 
     def process_timer_event(self, event: Event) -> None:
         """定时事件处理"""
+        self.td_api.retry()
+        if self.managed and (not self.account or monotonic() < self.commission.next_query):
+            return
         self.count += 1
         if self.count < 2:
             return
@@ -266,6 +305,7 @@ class CtpMdApi(MdApi):
 
         self.connect_status: bool = False
         self.login_status: bool = False
+        self.login_reqid = 0
         self.subscribed: set = set()
 
         self.userid: str = ""
@@ -277,23 +317,31 @@ class CtpMdApi(MdApi):
     def onFrontConnected(self) -> None:
         """服务器连接成功回报"""
         self.gateway.write_log("行情服务器连接成功")
+        self.gateway.observe_state(network=True)
         self.login()
 
     def onFrontDisconnected(self, reason: int) -> None:
         """服务器连接断开回报"""
         self.login_status = False
+        self.login_reqid = 0
+        self.gateway.on_connection_lost()
         self.gateway.write_log(f"行情服务器连接断开，原因{reason}")
 
     def onRspUserLogin(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """用户登录请求回报"""
+        if self.gateway.managed and (not last or not self.login_reqid or reqid != self.login_reqid):
+            return
+        self.login_reqid = 0
         if not error["ErrorID"]:
             self.login_status = True
+            self.gateway.observe_state(market_data_connected=True, network=True, authenticated=self.gateway.td_api.login_status)
             self.gateway.write_log("行情服务器登录成功")
 
             symbol: str
             for symbol in self.subscribed:
                 self.subscribeMarketData(symbol)
         else:
+            self.gateway.observe_state(state="AUTHENTICATION_FAILED", error_code="CTP_LOGIN_REJECTED")
             self.gateway.write_error("行情服务器登录失败", error)
 
     def onRspError(self, error: dict, reqid: int, last: bool) -> None:
@@ -315,7 +363,7 @@ class CtpMdApi(MdApi):
 
         # 过滤还没有收到合约数据前的行情推送
         symbol: str = data["InstrumentID"]
-        contract: ContractData | None = symbol_contract_map.get(symbol, None)
+        contract: ContractData | None = self.gateway.contracts.get(symbol, None)
         if not contract:
             return
 
@@ -405,6 +453,7 @@ class CtpMdApi(MdApi):
         }
 
         self.reqid += 1
+        self.login_reqid = self.reqid
         self.reqUserLogin(ctp_req, self.reqid)
 
     def subscribe(self, req: SubscribeRequest) -> None:
@@ -416,6 +465,7 @@ class CtpMdApi(MdApi):
     def close(self) -> None:
         """关闭连接"""
         if self.connect_status:
+            self.connect_status = False
             self.exit()
 
     def update_date(self) -> None:
@@ -461,11 +511,59 @@ class CtpTdApi(TdApi):
 
         # 保证本地 SUBMITTING 先于该笔柜台回报入队；锁内不要再发单
         self.order_lock: Lock = Lock()
+        self.lock = RLock()
+        self.online = False
+        self.attempts = 0
+        self.retry_at: float | None = None
+        self.auth_reqid = self.login_reqid = self.settlement_reqid = self.instrument_reqid = 0
+        self.retry_instruments = False
+        self.account_reqid = 0
+        self.accounts: list[AccountData] = []
+        self.pending: dict[str, Callable] = {}
+
+    def next_request_id(self) -> int:
+        with self.lock:
+            self.reqid += 1
+            return self.reqid
+
+    def invalidate(self) -> None:
+        with self.lock:
+            self.online = self.login_status = self.auth_status = False
+            self.retry_at = None
+            self.retry_instruments = False
+            self.auth_reqid = self.login_reqid = self.settlement_reqid = self.instrument_reqid = 0
+            self.position_reqid = max(self.position_reqid, self.reqid)
+            self.position_query_finished = True
+            self.positions.clear()
+            self.accounts.clear()
+            self.pending.clear()
+            self.order_data.clear()
+            self.trade_data.clear()
+            self.gateway.commission.disconnect()
+            self.gateway.trading_day = None
+            if self.gateway.managed:
+                self.contract_inited = False
+
+    def retry(self) -> None:
+        with self.lock:
+            if not self.online:
+                return
+            if self.retry_at is not None and monotonic() >= self.retry_at:
+                self.retry_at = None
+                self.attempts += 1
+                self.authenticate()
+            if self.retry_instruments:
+                self.query_instruments()
+
 
     def onFrontConnected(self) -> None:
         """服务器连接成功回报"""
         self.gateway.write_log("交易服务器连接成功")
 
+        self.online = True
+        self.attempts = 0
+        self.retry_at = None
+        self.gateway.observe_state(network=True)
         if self.auth_code:
             self.authenticate()
         else:
@@ -473,15 +571,28 @@ class CtpTdApi(TdApi):
 
     def onFrontDisconnected(self, reason: int) -> None:
         """服务器连接断开回报"""
-        self.login_status = False
-        # 断线前已发出但还没有收到首包的持仓查询也要作废
-        self.position_reqid = max(self.position_reqid, self.reqid)
-        self.position_query_finished = True
-        self.positions.clear()
+        self.invalidate()
+        self.gateway.on_connection_lost()
         self.gateway.write_log(f"交易服务器连接断开，原因{reason}")
 
     def onRspAuthenticate(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """用户授权验证回报"""
+        if self.gateway.managed:
+            with self.lock:
+                if not self.online or not last or reqid != self.auth_reqid or not self.auth_reqid:
+                    return
+                self.auth_reqid = 0
+                self.retry_at = None
+                code = error["ErrorID"]
+                if not code:
+                    self.gateway.observe_state(ctp_auth_error_id=None, error_code=None)
+                elif code in (7, 8) and self.attempts < 2:
+                    self.retry_at = monotonic() + (15, 60)[self.attempts]
+                    self.gateway.observe_state(state="NETWORK_CONNECTED", authenticated=False,
+                                               error_code="CTP_AUTH_FRONT_NOT_READY", ctp_auth_error_id=code)
+                else:
+                    self.gateway.observe_state(state="AUTHENTICATION_FAILED", authenticated=False,
+                                               error_code="CTP_AUTH_REJECTED", ctp_auth_error_id=code)
         if not error['ErrorID']:
             self.auth_status = True
             self.gateway.write_log("交易服务器授权验证成功")
@@ -495,7 +606,13 @@ class CtpTdApi(TdApi):
 
     def onRspUserLogin(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """用户登录请求回报"""
+        if self.gateway.managed and (not self.online or not last or not self.login_reqid or reqid != self.login_reqid):
+            return
+        self.login_reqid = 0
         if not error["ErrorID"]:
+            day = data.get("TradingDay")
+            self.gateway.trading_day = day if isinstance(day, str) and len(day) == 8 and day.isascii() and day.isdecimal() else None
+            self.gateway.observe_state(network=True, authenticated=True, error_code=None)
             self.frontid = data["FrontID"]
             self.sessionid = data["SessionID"]
             self.login_status = True
@@ -506,10 +623,11 @@ class CtpTdApi(TdApi):
                 "BrokerID": self.brokerid,
                 "InvestorID": self.userid
             }
-            self.reqid += 1
-            self.reqSettlementInfoConfirm(ctp_req, self.reqid)
+            self.settlement_reqid = self.next_request_id()
+            self.reqSettlementInfoConfirm(ctp_req, self.settlement_reqid)
         else:
             self.login_failed = True
+            self.gateway.observe_state(state="AUTHENTICATION_FAILED", authenticated=False, error_code="CTP_LOGIN_REJECTED")
 
             self.gateway.write_error("交易服务器登录失败", error)
 
@@ -519,7 +637,7 @@ class CtpTdApi(TdApi):
         orderid: str = f"{self.frontid}_{self.sessionid}_{order_ref}"
 
         symbol: str = data["InstrumentID"]
-        contract: ContractData = symbol_contract_map[symbol]
+        contract: ContractData = self.gateway.contracts[symbol]
 
         order: OrderData = OrderData(
             symbol=symbol,
@@ -543,20 +661,56 @@ class CtpTdApi(TdApi):
 
     def onRspSettlementInfoConfirm(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """确认结算单回报"""
-        self.gateway.write_log("结算信息确认成功")
+        if self.gateway.managed and (not self.login_status or not self.settlement_reqid or reqid != self.settlement_reqid or not last):
+            return
+        self.settlement_reqid = 0
+        if error.get("ErrorID"):
+            self.gateway.write_error("Settlement confirmation failed", error)
+            return
+        self.query_instruments()
 
-        # 由于流控，单次查询可能失败，通过while循环持续尝试，直到成功发出请求
-        while True:
-            self.reqid += 1
-            n: int = self.reqQryInstrument({}, self.reqid)
+    def query_instruments(self) -> None:
+        self.instrument_reqid = self.next_request_id()
+        result = self.reqQryInstrument({}, self.instrument_reqid)
+        self.retry_instruments = result in (-2, -3)
+        if result:
+            self.instrument_reqid = 0
+            if not self.retry_instruments:
+                self.gateway.observe_state(error_code="CTP_QUERY_REJECTED")
 
-            if not n:
-                break
-            else:
-                sleep(1)
+    def onRspError(self, error: dict, reqid: int, last: bool) -> None:
+        with self.lock:
+            if error.get("ErrorID"):
+                if reqid == self.position_reqid:
+                    self.fail_query("positions")
+                elif reqid == self.account_reqid:
+                    self.fail_query("accounts")
+                elif reqid == self.instrument_reqid:
+                    self.instrument_reqid = 0
+                self.gateway.commission.receive({}, error, reqid, last)
+                self.gateway.write_error("CTP request failed", error)
+
+    def onRspQryInstrumentCommissionRate(self, data: dict, error: dict, reqid: int, last: bool) -> None:
+        self.gateway.commission.receive(data, error, reqid, last)
+
+    def fail_query(self, table: str) -> None:
+        if table == "positions":
+            self.positions.clear()
+            self.position_query_finished = True
+        else:
+            self.accounts.clear()
+        publish = self.pending.pop(table, None)
+        if publish:
+            publish(None)
+            self.gateway.observe_state(error_code="CTP_QUERY_REJECTED")
 
     def onRspQryInvestorPosition(self, data: dict, error: dict, reqid: int, last: bool) -> None:
-        """持仓查询回报"""
+        with self.lock:
+            if self.gateway.managed and (reqid != self.position_reqid or "positions" not in self.pending):
+                return
+            self.receive_positions(data, error, reqid, last)
+
+    def receive_positions(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         # 请求编号由各类交易请求共用，只按持仓回报切换批次
         if reqid < self.position_reqid or (reqid == self.position_reqid and self.position_query_finished):
             return
@@ -566,16 +720,23 @@ class CtpTdApi(TdApi):
             self.position_reqid = reqid
 
         if error.get("ErrorID"):
-            self.position_query_finished = True
-            self.positions.clear()
+            self.fail_query("positions")
             self.gateway.write_error("持仓查询失败", error)
             return
 
         self.position_query_finished = last
+        if data and self.gateway.managed:
+            numeric = ("Position", "YdPosition", "TodayPosition", "PositionCost", "PositionProfit", "LongFrozen", "ShortFrozen")
+            if (not valid_numbers(data, numeric) or data["Position"] < 0
+                    or data.get("PosiDirection") not in DIRECTION_CTP2VT
+                    or (data["Position"] and data.get("InstrumentID") not in self.gateway.contracts)
+                    or data.get("InvestorID", self.userid) != self.userid):
+                self.fail_query("positions")
+                return
         if data:
             # 必须已经收到了合约信息后才能处理
-            symbol: str = data["InstrumentID"]
-            contract: ContractData | None = symbol_contract_map.get(symbol, None)
+            symbol: str = data.get("InstrumentID", "")
+            contract: ContractData | None = self.gateway.contracts.get(symbol, None)
 
             if contract:
                 # 获取之前缓存的持仓数据缓存
@@ -593,10 +754,10 @@ class CtpTdApi(TdApi):
                 # 对于上期所昨仓需要特殊处理
                 if position.exchange in {Exchange.SHFE, Exchange.INE}:
                     if data["YdPosition"] and not data["TodayPosition"]:
-                        position.yd_volume = data["Position"]
+                        position.yd_volume += data["Position"]
                 # 对于其他交易所昨仓的计算
                 else:
-                    position.yd_volume = data["Position"] - data["TodayPosition"]
+                    position.yd_volume += data["Position"] - data["TodayPosition"]
 
                 # 获取合约的乘数信息
                 size: float = contract.size
@@ -620,29 +781,66 @@ class CtpTdApi(TdApi):
                     position.frozen += data["LongFrozen"]
 
         if last:
-            for position in self.positions.values():
-                self.gateway.on_position(position)
-
+            rows = list(self.positions.values())
             self.positions.clear()
 
+            def emit() -> None:
+                for item in rows:
+                    self.gateway.on_position(item)
+
+            publish = self.pending.pop("positions", None)
+            if not publish:
+                emit()
+            elif publish(emit):
+                self.gateway.observe_state(positions_initialized=True)
+
     def onRspQryTradingAccount(self, data: dict, error: dict, reqid: int, last: bool) -> None:
-        """资金查询回报"""
-        if "AccountID" not in data:
-            return
+        with self.lock:
+            if self.gateway.managed and (reqid != self.account_reqid or "accounts" not in self.pending):
+                return
+            if error.get("ErrorID"):
+                self.fail_query("accounts")
+                return
+            if data:
+                numeric = ("Balance", "FrozenMargin", "FrozenCash", "FrozenCommission", "Available")
+                if not data.get("AccountID") or not valid_numbers(data, numeric):
+                    self.fail_query("accounts")
+                    return
+                account: AccountData = AccountData(
+                    accountid=data["AccountID"],
+                    balance=data["Balance"],
+                    frozen=data["FrozenMargin"] + data["FrozenCash"] + data["FrozenCommission"],
+                    gateway_name=self.gateway_name
+                )
+                account.available = data["Available"]
 
-        account: AccountData = AccountData(
-            accountid=data["AccountID"],
-            balance=data["Balance"],
-            frozen=data["FrozenMargin"] + data["FrozenCash"] + data["FrozenCommission"],
-            gateway_name=self.gateway_name
-        )
-        account.available = data["Available"]
+                account.__dict__["source_currency"] = data.get("CurrencyID")
+                if not self.gateway.managed:
+                    self.gateway.on_account(account)
+                    return
+                self.accounts.append(account)
+            if last and self.gateway.managed:
+                if not self.accounts:
+                    self.fail_query("accounts")
+                    return
+                rows, self.accounts = self.accounts, []
 
-        self.gateway.on_account(account)
+                def emit() -> None:
+                    for item in rows:
+                        self.gateway.on_account(item)
+
+                if self.pending.pop("accounts")(emit):
+                    self.gateway.observe_state(account_initialized=True)
 
     def onRspQryInstrument(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """合约查询回报"""
-        product: Product | None = PRODUCT_CTP2VT.get(data["ProductClass"], None)
+        if self.gateway.managed and (not self.instrument_reqid or reqid != self.instrument_reqid):
+            return
+        if error.get("ErrorID"):
+            self.instrument_reqid = 0
+            self.gateway.observe_state(error_code="CTP_QUERY_REJECTED")
+            return
+        product: Product | None = PRODUCT_CTP2VT.get(data.get("ProductClass", ""))
         if product:
             contract: ContractData = ContractData(
                 symbol=data["InstrumentID"],
@@ -673,10 +871,11 @@ class CtpTdApi(TdApi):
 
             self.gateway.on_contract(contract)
 
-            symbol_contract_map[contract.symbol] = contract
+            self.gateway.contracts[contract.symbol] = contract
 
         if last:
-            self.contract_inited = True
+            self.instrument_reqid = 0
+            self.contract_inited = bool(self.gateway.contracts)
             self.gateway.write_log("合约信息查询成功")
 
             for data in self.order_data:
@@ -694,7 +893,7 @@ class CtpTdApi(TdApi):
             return
 
         symbol: str = data["InstrumentID"]
-        contract: ContractData = symbol_contract_map[symbol]
+        contract: ContractData = self.gateway.contracts[symbol]
 
         frontid: int = data["FrontID"]
         sessionid: int = data["SessionID"]
@@ -757,7 +956,7 @@ class CtpTdApi(TdApi):
             return
 
         symbol: str = data["InstrumentID"]
-        contract: ContractData = symbol_contract_map[symbol]
+        contract: ContractData = self.gateway.contracts[symbol]
 
         orderid: str = self.sysid_orderid_map[data["OrderSysID"]]
 
@@ -825,8 +1024,8 @@ class CtpTdApi(TdApi):
             "UserProductInfo": self.product_info
         }
 
-        self.reqid += 1
-        self.reqAuthenticate(ctp_req, self.reqid)
+        self.auth_reqid = self.next_request_id()
+        self.reqAuthenticate(ctp_req, self.auth_reqid)
 
     def login(self) -> None:
         """用户登录"""
@@ -839,8 +1038,8 @@ class CtpTdApi(TdApi):
             "BrokerID": self.brokerid
         }
 
-        self.reqid += 1
-        self.reqUserLogin(ctp_req, self.reqid)
+        self.login_reqid = self.next_request_id()
+        self.reqUserLogin(ctp_req, self.login_reqid)
 
     def send_order(self, req: OrderRequest) -> str:
         """委托下单"""
@@ -882,8 +1081,7 @@ class CtpTdApi(TdApi):
         }
 
         with self.order_lock:
-            self.reqid += 1
-            n: int = self.reqOrderInsert(ctp_req, self.reqid)
+            n: int = self.reqOrderInsert(ctp_req, self.next_request_id())
             if n:
                 self.gateway.write_log(f"委托请求发送失败，错误代码：{n}")
                 return ""
@@ -912,31 +1110,47 @@ class CtpTdApi(TdApi):
             "InvestorID": self.userid
         }
 
-        self.reqid += 1
-        self.reqOrderAction(ctp_req, self.reqid)
+        self.reqOrderAction(ctp_req, self.next_request_id())
 
     def query_account(self) -> None:
-        """查询资金"""
-        self.reqid += 1
-        self.reqQryTradingAccount({}, self.reqid)
+        self.issue_query("accounts", self.reqQryTradingAccount, {})
 
     def query_position(self) -> None:
-        """查询持仓"""
-        if not symbol_contract_map:
-            return
+        if self.gateway.contracts:
+            self.issue_query("positions", self.reqQryInvestorPosition,
+                             {"BrokerID": self.brokerid, "InvestorID": self.userid})
 
-        ctp_req: dict = {
-            "BrokerID": self.brokerid,
-            "InvestorID": self.userid
-        }
-
-        self.reqid += 1
-        self.reqQryInvestorPosition(ctp_req, self.reqid)
+    def issue_query(self, table: str, request: Callable, payload: dict) -> None:
+        with self.lock:
+            if self.gateway.managed and (not self.login_status or (table == "positions" and not self.contract_inited)):
+                return
+            reqid = self.next_request_id()
+            if self.gateway.managed:
+                self.pending[table] = self.gateway.begin_snapshot(table)
+                if table == "positions":
+                    self.positions.clear()
+                    self.position_reqid = reqid
+                    self.position_query_finished = False
+                else:
+                    self.accounts.clear()
+                    self.account_reqid = reqid
+            try:
+                result = request(payload, reqid)
+            except Exception:
+                self.fail_query(table)
+                raise
+            if result:
+                self.fail_query(table)
 
     def close(self) -> None:
         """关闭连接"""
         if self.connect_status:
+            self.connect_status = False
             self.exit()
+
+
+def valid_numbers(data: dict, keys: tuple[str, ...]) -> bool:
+    return all(type(data.get(k)) in (int, float) and isfinite(data[k]) and abs(data[k]) < MAX_FLOAT for k in keys)
 
 
 def adjust_price(price: float) -> float:
